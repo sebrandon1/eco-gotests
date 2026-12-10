@@ -3,6 +3,8 @@ package version
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"strings"
 
 	"github.com/Masterminds/semver/v3"
@@ -13,6 +15,7 @@ import (
 	"github.com/rh-ecosystem-edge/eco-gotests/tests/cnf/ran/internal/ranparam"
 	"github.com/rh-ecosystem-edge/eco-gotests/tests/internal/cluster"
 	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"k8s.io/klog/v2"
 )
 
@@ -41,26 +44,79 @@ func GetOCPVersion(client *clients.Settings) (string, error) {
 	return clusterVersion.Object.Status.Desired.Version, nil
 }
 
-// GetClusterName extracts the cluster name from provided kubeconfig, assuming there's one cluster in the kubeconfig.
+// GetClusterName extracts the cluster name from the provided kubeconfig. It uses the cluster of the current context,
+// or the only cluster when there is no current context. The name is parsed from the API host, which must look like
+// api.<cluster-name>.<base-domain>. When the cluster sets tls-server-name, as kubeconfigs that point at a node IP do,
+// that name is used instead of the server URL's host.
 func GetClusterName(kubeconfigPath string) (string, error) {
-	rawConfig, _ := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
+	rawConfig, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
 		&clientcmd.ClientConfigLoadingRules{ExplicitPath: kubeconfigPath},
-		&clientcmd.ConfigOverrides{
-			CurrentContext: "",
-		}).RawConfig()
-
-	for _, cluster := range rawConfig.Clusters {
-		// Get a cluster name by parsing it from the server hostname. Expects the url to start with
-		// `https://api.cluster-name.` so splitting by `.` gives the cluster name.
-		splits := strings.Split(cluster.Server, ".")
-		clusterName := splits[1]
-
-		klog.V(ranparam.LogLevel).Infof("cluster name %s found for kubeconfig at %s", clusterName, kubeconfigPath)
-
-		return clusterName, nil
+		&clientcmd.ConfigOverrides{}).RawConfig()
+	if err != nil {
+		return "", fmt.Errorf("failed to load kubeconfig at %s: %w", kubeconfigPath, err)
 	}
 
-	return "", fmt.Errorf("could not get cluster name for kubeconfig at %s", kubeconfigPath)
+	cluster, err := kubeconfigCluster(rawConfig)
+	if err != nil {
+		return "", fmt.Errorf("could not get cluster name for kubeconfig at %s: %w", kubeconfigPath, err)
+	}
+
+	host := cluster.TLSServerName
+	if host == "" {
+		serverURL, err := url.Parse(cluster.Server)
+		if err != nil {
+			return "", fmt.Errorf("could not parse server %q in kubeconfig at %s: %w", cluster.Server, kubeconfigPath, err)
+		}
+
+		host = serverURL.Hostname()
+	}
+
+	clusterName, err := clusterNameFromAPIHost(host)
+	if err != nil {
+		return "", fmt.Errorf("could not get cluster name for kubeconfig at %s: %w", kubeconfigPath, err)
+	}
+
+	klog.V(ranparam.LogLevel).Infof("cluster name %s found for kubeconfig at %s", clusterName, kubeconfigPath)
+
+	return clusterName, nil
+}
+
+// kubeconfigCluster returns the cluster of the current context, or the only cluster when there is no current context.
+func kubeconfigCluster(rawConfig clientcmdapi.Config) (*clientcmdapi.Cluster, error) {
+	if kubeContext, ok := rawConfig.Contexts[rawConfig.CurrentContext]; ok {
+		if cluster, ok := rawConfig.Clusters[kubeContext.Cluster]; ok {
+			return cluster, nil
+		}
+
+		return nil, fmt.Errorf("current context %q refers to missing cluster %q",
+			rawConfig.CurrentContext, kubeContext.Cluster)
+	}
+
+	if len(rawConfig.Clusters) != 1 {
+		return nil, fmt.Errorf("no current context and %d clusters to choose from", len(rawConfig.Clusters))
+	}
+
+	for _, cluster := range rawConfig.Clusters {
+		return cluster, nil
+	}
+
+	return nil, errors.New("no clusters found")
+}
+
+// clusterNameFromAPIHost returns <cluster-name> from an API host of the form api.<cluster-name>.<base-domain> or
+// api-int.<cluster-name>.<base-domain>.
+func clusterNameFromAPIHost(host string) (string, error) {
+	if net.ParseIP(host) != nil {
+		return "", fmt.Errorf("server host %s is an IP address and tls-server-name is not set; "+
+			"set tls-server-name or the cluster name (for example ECO_CNF_RAN_SPOKE1_NAME)", host)
+	}
+
+	labels := strings.Split(host, ".")
+	if len(labels) < 3 || (labels[0] != "api" && labels[0] != "api-int") || labels[1] == "" {
+		return "", fmt.Errorf("host %q is not of the form api.<cluster-name>.<base-domain>", host)
+	}
+
+	return labels[1], nil
 }
 
 // GetOperatorVersionFromCsv returns operator version from csv, or an empty string if no CSV for the provided operator

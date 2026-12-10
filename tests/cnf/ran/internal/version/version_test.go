@@ -3,9 +3,12 @@
 package version
 
 import (
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
 
 //nolint:funlen
@@ -142,4 +145,113 @@ func TestIsVersionStringInRange(t *testing.T) {
 			assert.NoError(t, err)
 		}
 	}
+}
+
+//nolint:funlen
+func TestGetClusterName(t *testing.T) {
+	testCases := []struct {
+		name           string
+		clusters       map[string]*clientcmdapi.Cluster
+		currentCluster string
+		expectedName   string
+		expectedError  bool
+	}{
+		{
+			name:           "api hostname",
+			clusters:       map[string]*clientcmdapi.Cluster{"c1": {Server: "https://api.spoke1.example.com:6443"}},
+			currentCluster: "c1",
+			expectedName:   "spoke1",
+		},
+		{
+			name:           "api-int hostname",
+			clusters:       map[string]*clientcmdapi.Cluster{"c1": {Server: "https://api-int.spoke1.example.com:6443"}},
+			currentCluster: "c1",
+			expectedName:   "spoke1",
+		},
+		{
+			name: "IP server with tls-server-name",
+			clusters: map[string]*clientcmdapi.Cluster{"c1": {
+				Server: "https://192.0.2.16:6443", TLSServerName: "api.spoke1.example.com",
+			}},
+			currentCluster: "c1",
+			expectedName:   "spoke1",
+		},
+		{
+			name:           "IP server without tls-server-name",
+			clusters:       map[string]*clientcmdapi.Cluster{"c1": {Server: "https://192.0.2.16:6443"}},
+			currentCluster: "c1",
+			expectedError:  true,
+		},
+		{
+			name:           "IPv6 server without tls-server-name",
+			clusters:       map[string]*clientcmdapi.Cluster{"c1": {Server: "https://[2001:db8::16]:6443"}},
+			currentCluster: "c1",
+			expectedError:  true,
+		},
+		{
+			name:           "hostname without dots",
+			clusters:       map[string]*clientcmdapi.Cluster{"c1": {Server: "https://localhost:6443"}},
+			currentCluster: "c1",
+			expectedError:  true,
+		},
+		{
+			name:           "hostname without api prefix",
+			clusters:       map[string]*clientcmdapi.Cluster{"c1": {Server: "https://console.spoke1.example.com:6443"}},
+			currentCluster: "c1",
+			expectedError:  true,
+		},
+		{
+			name: "current context selects the cluster",
+			clusters: map[string]*clientcmdapi.Cluster{
+				"c1": {Server: "https://api.spoke1.example.com:6443"},
+				"c2": {Server: "https://api.spoke2.example.com:6443"},
+			},
+			currentCluster: "c2",
+			expectedName:   "spoke2",
+		},
+		{
+			name:         "single cluster without current context",
+			clusters:     map[string]*clientcmdapi.Cluster{"c1": {Server: "https://api.spoke1.example.com:6443"}},
+			expectedName: "spoke1",
+		},
+		{
+			name: "several clusters without current context",
+			clusters: map[string]*clientcmdapi.Cluster{
+				"c1": {Server: "https://api.spoke1.example.com:6443"},
+				"c2": {Server: "https://api.spoke2.example.com:6443"},
+			},
+			expectedError: true,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			config := clientcmdapi.NewConfig()
+			config.Clusters = testCase.clusters
+
+			for clusterName := range testCase.clusters {
+				config.Contexts[clusterName] = &clientcmdapi.Context{Cluster: clusterName}
+			}
+
+			config.CurrentContext = testCase.currentCluster
+
+			kubeconfigPath := filepath.Join(t.TempDir(), "kubeconfig")
+			assert.NoError(t, clientcmd.WriteToFile(*config, kubeconfigPath))
+
+			clusterName, err := GetClusterName(kubeconfigPath)
+			if testCase.expectedError {
+				assert.Error(t, err)
+
+				return
+			}
+
+			assert.NoError(t, err)
+			assert.Equal(t, testCase.expectedName, clusterName)
+		})
+	}
+}
+
+func TestGetClusterNameMissingFile(t *testing.T) {
+	_, err := GetClusterName(filepath.Join(t.TempDir(), "missing"))
+	assert.Error(t, err)
 }
